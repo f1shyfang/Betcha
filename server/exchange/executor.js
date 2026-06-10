@@ -3,6 +3,12 @@
 // margin = positionMargin(); fills realize P&L on reductions to
 // ledger_entries('realized_pnl'); no premium booked. availableCash nets margin
 // + open-order escrow. The bot (allowShort) skips margin/short/leverage checks.
+//
+// All fill side effects are written in a constant number of batched queries
+// (unnest arrays), independent of how many makers an order sweeps. The matching
+// core (executeOnBook) runs against a caller-supplied in-memory book inside an
+// already-open transaction, so the bot driver can place its whole ladder in one
+// txn with one book load (see botDriver.js).
 const { loadBook } = require('./book');
 const { matchOrder } = require('./matching');
 const { applyFill } = require('./positions');
@@ -34,14 +40,45 @@ async function loadPosition(q, marketId, userId) {
   return { shares: Number(rows[0].shares), avgEntry: Number(rows[0].avg_entry), realizedPnl: Number(rows[0].realized_pnl), leverage: Number(rows[0].leverage) };
 }
 
-async function savePosition(q, marketId, userId, p, leverage) {
-  const lev = p.shares === 0 ? 1 : (leverage || 1);
-  const margin = positionMargin({ shares: p.shares, avgEntry: p.avgEntry, leverage: lev });
+// One round trip for any number of users; absent rows come back as the same
+// flat default loadPosition uses.
+async function loadPositionsBatch(q, marketId, userIds) {
+  const { rows } = await q(
+    `SELECT user_id, shares, avg_entry, realized_pnl, leverage
+     FROM positions WHERE market_id=$1 AND user_id = ANY($2)`,
+    [marketId, userIds]);
+  const byUser = new Map();
+  for (const r of rows) {
+    byUser.set(r.user_id, { shares: Number(r.shares), avgEntry: Number(r.avg_entry), realizedPnl: Number(r.realized_pnl), leverage: Number(r.leverage) });
+  }
+  for (const u of userIds) {
+    if (!byUser.has(u)) byUser.set(u, { shares: 0, avgEntry: 0, realizedPnl: 0, leverage: 1 });
+  }
+  return byUser;
+}
+
+// Batched upsert of every touched position. entries: [{ userId, pos, leverage }].
+async function savePositionsBatch(q, marketId, entries) {
+  if (entries.length === 0) return;
+  const users = [], shares = [], avgEntries = [], realized = [], margins = [], leverages = [];
+  for (const { userId, pos, leverage } of entries) {
+    const lev = pos.shares === 0 ? 1 : (leverage || 1);
+    users.push(userId);
+    shares.push(pos.shares);
+    avgEntries.push(pos.avgEntry);
+    realized.push(Math.round(pos.realizedPnl));
+    margins.push(positionMargin({ shares: pos.shares, avgEntry: pos.avgEntry, leverage: lev }));
+    leverages.push(lev);
+  }
   await q(
     `INSERT INTO positions (market_id, user_id, shares, avg_entry, realized_pnl, margin_posted, leverage, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7, now())
-     ON CONFLICT (market_id, user_id) DO UPDATE SET shares=$3, avg_entry=$4, realized_pnl=$5, margin_posted=$6, leverage=$7, updated_at=now()`,
-    [marketId, userId, p.shares, p.avgEntry, Math.round(p.realizedPnl), margin, lev]);
+     SELECT $1, u.user_id, u.shares, u.avg_entry, u.realized_pnl, u.margin_posted, u.leverage, now()
+     FROM unnest($2::text[], $3::int[], $4::numeric[], $5::int[], $6::int[], $7::int[])
+       AS u(user_id, shares, avg_entry, realized_pnl, margin_posted, leverage)
+     ON CONFLICT (market_id, user_id) DO UPDATE SET
+       shares=EXCLUDED.shares, avg_entry=EXCLUDED.avg_entry, realized_pnl=EXCLUDED.realized_pnl,
+       margin_posted=EXCLUDED.margin_posted, leverage=EXCLUDED.leverage, updated_at=now()`,
+    [marketId, users, shares, avgEntries, realized, margins, leverages]);
 }
 
 async function availableCashTx(q, userId) {
@@ -56,6 +93,131 @@ async function availableCashTx(q, userId) {
                    FROM orders WHERE user_id=$1 AND status IN ('open','partial')),0)
      )::int AS cash`, [userId]);
   return rows[0].cash;
+}
+
+function addToBook(book, order) {
+  // Arrays stay sequence-ascending: a freshly inserted order always has the
+  // largest sequence, so push preserves loadBook's ORDER BY sequence ASC.
+  book.byId.set(order.id, order);
+  (order.side === 'buy' ? book.bids : book.asks).push(order);
+}
+
+// Executes one validated order against an open transaction `q` that already
+// holds the per-market advisory lock. `book` is mutated in place (maker
+// quantities reduced, filled makers pruned, residual appended) so a caller
+// placing several orders in one txn keeps a consistent view. The caller is
+// responsible for the market-open check and any margin checks.
+async function executeOnBook(q, book, { marketId, userId, side, price, qty, leverage }) {
+  const { rows: orows } = await q(
+    `INSERT INTO orders (market_id, user_id, side, price, quantity, filled_quantity, leverage, status)
+     VALUES ($1,$2,$3,$4,$5,0,$6,'open') RETURNING id, sequence`,
+    [marketId, userId, side, price, qty, leverage]);
+  const incomingId = orows[0].id;
+  const sequence = Number(orows[0].sequence);
+
+  const { fills, filledQty, residualQty } = matchOrder({ side, price, qty }, book);
+
+  if (fills.length === 0) {
+    // Pure resting order: the INSERT above already wrote its final state.
+    addToBook(book, { id: incomingId, userId, side, price, qty: residualQty, sequence, leverage });
+    return { orderId: incomingId, fills, filledQty, residualQty };
+  }
+
+  const makerUsers = [...new Set(fills.map((f) => f.makerUserId).filter((u) => u !== userId))];
+  const posByUser = await loadPositionsBatch(q, marketId, [userId, ...makerUsers]);
+
+  let takerPos = posByUser.get(userId);
+  const takerSharesBefore = takerPos.shares;
+  const takerLevBefore = takerPos.leverage;
+  const takerRealizedBefore = takerPos.realizedPnl;
+  const makerPos = new Map();
+  const makerOrderLev = new Map();
+  const makerSharesBefore = new Map();
+  const makerLevBefore = new Map();
+  const makerRealizedBefore = new Map();
+
+  for (const fill of fills) {
+    const maker = book.byId.get(fill.makerId);
+    takerPos = applyFill(takerPos, side, fill.price, fill.qty);
+    if (maker.userId === userId) {
+      takerPos = applyFill(takerPos, maker.side, fill.price, fill.qty);
+    } else {
+      if (!makerPos.has(maker.userId)) {
+        const mp = posByUser.get(maker.userId);
+        makerPos.set(maker.userId, mp);
+        makerOrderLev.set(maker.userId, maker.leverage || mp.leverage || 1);
+        makerSharesBefore.set(maker.userId, mp.shares);
+        makerLevBefore.set(maker.userId, mp.leverage);
+        makerRealizedBefore.set(maker.userId, mp.realizedPnl);
+      }
+      makerPos.set(maker.userId, applyFill(makerPos.get(maker.userId), maker.side, fill.price, fill.qty));
+    }
+  }
+
+  // Batched writes — one query each regardless of fill count.
+  await q(
+    `UPDATE orders o
+     SET filled_quantity = o.filled_quantity + v.qty,
+         status = CASE WHEN o.filled_quantity + v.qty >= o.quantity THEN 'filled' ELSE 'partial' END
+     FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::int[]) AS qty) v
+     WHERE o.id = v.id`,
+    [fills.map((f) => f.makerId), fills.map((f) => f.qty)]);
+
+  await q(
+    `INSERT INTO trades (market_id, price, quantity, taker_order_id, maker_order_id, taker_user, maker_user)
+     SELECT $1, t.price, t.qty, $2, t.maker_order_id, $3, t.maker_user
+     FROM unnest($4::int[], $5::int[], $6::uuid[], $7::text[]) AS t(price, qty, maker_order_id, maker_user)`,
+    [marketId, incomingId, userId,
+     fills.map((f) => f.price), fills.map((f) => f.qty), fills.map((f) => f.makerId), fills.map((f) => f.makerUserId)]);
+
+  const ledgerUsers = [];
+  const ledgerDeltas = [];
+  const takerRealizedDelta = Math.round(takerPos.realizedPnl - takerRealizedBefore);
+  if (takerRealizedDelta !== 0) { ledgerUsers.push(userId); ledgerDeltas.push(takerRealizedDelta); }
+  for (const [mUser, mPos] of makerPos) {
+    const d = Math.round(mPos.realizedPnl - makerRealizedBefore.get(mUser));
+    if (d !== 0) { ledgerUsers.push(mUser); ledgerDeltas.push(d); }
+  }
+  if (ledgerUsers.length > 0) {
+    // ux_ledger_market_user_reason is UNIQUE on (market_id, user_id, reason):
+    // realized P&L accumulates into the one row per user per market.
+    await q(
+      `INSERT INTO ledger_entries (user_id, market_id, delta, reason)
+       SELECT l.user_id, $1, l.delta, 'realized_pnl'
+       FROM unnest($2::text[], $3::int[]) AS l(user_id, delta)
+       ON CONFLICT (market_id, user_id, reason)
+       DO UPDATE SET delta = ledger_entries.delta + EXCLUDED.delta`,
+      [marketId, ledgerUsers, ledgerDeltas]);
+  }
+
+  const positionEntries = [
+    { userId, pos: takerPos, leverage: effectiveLeverage(takerSharesBefore, takerLevBefore, takerPos.shares, leverage) },
+  ];
+  for (const [mUser, mPos] of makerPos) {
+    positionEntries.push({
+      userId: mUser,
+      pos: mPos,
+      leverage: effectiveLeverage(makerSharesBefore.get(mUser), makerLevBefore.get(mUser), mPos.shares, makerOrderLev.get(mUser)),
+    });
+  }
+  await savePositionsBatch(q, marketId, positionEntries);
+
+  const incomingStatus = filledQty >= qty ? 'filled' : (filledQty > 0 ? 'partial' : 'open');
+  await q(`UPDATE orders SET filled_quantity=$2, status=$3 WHERE id=$1`, [incomingId, filledQty, incomingStatus]);
+
+  // Reflect the fills in the in-memory book.
+  for (const fill of fills) {
+    const maker = book.byId.get(fill.makerId);
+    maker.qty -= fill.qty;
+    if (maker.qty <= 0) book.byId.delete(maker.id);
+  }
+  book.bids = book.bids.filter((o) => o.qty > 0);
+  book.asks = book.asks.filter((o) => o.qty > 0);
+  if (residualQty > 0) {
+    addToBook(book, { id: incomingId, userId, side, price, qty: residualQty, sequence, leverage });
+  }
+
+  return { orderId: incomingId, fills, filledQty, residualQty };
 }
 
 async function placeOrder(input, deps) {
@@ -101,77 +263,11 @@ async function placeOrder(input, deps) {
     }
 
     const lev = allowShort ? Math.min(leverage || 1, 10) : leverage;
-    const { rows: orows } = await q(
-      `INSERT INTO orders (market_id, user_id, side, price, quantity, filled_quantity, leverage, status)
-       VALUES ($1,$2,$3,$4,$5,0,$6,'open') RETURNING id`,
-      [marketId, userId, side, price, qty, lev]);
-    const incomingId = orows[0].id;
-
     const book = await loadBook(marketId, q);
-    book.bids = book.bids.filter((o) => o.id !== incomingId);
-    book.asks = book.asks.filter((o) => o.id !== incomingId);
-    book.byId.delete(incomingId);
-
-    const { fills, filledQty, residualQty } = matchOrder({ side, price, qty }, book);
-
-    let takerPos = await loadPosition(q, marketId, userId);
-    const takerSharesBefore = takerPos.shares;
-    const takerLevBefore = takerPos.leverage;
-    const takerRealizedBefore = takerPos.realizedPnl;
-    const makerPos = new Map();
-    const makerOrderLev = new Map();
-    const makerSharesBefore = new Map();
-    const makerLevBefore = new Map();
-    const makerRealizedBefore = new Map();
-
-    for (const fill of fills) {
-      const maker = book.byId.get(fill.makerId);
-      takerPos = applyFill(takerPos, side, fill.price, fill.qty);
-      if (maker.userId === userId) {
-        takerPos = applyFill(takerPos, maker.side, fill.price, fill.qty);
-      } else {
-        if (!makerPos.has(maker.userId)) {
-          const mp = await loadPosition(q, marketId, maker.userId);
-          makerPos.set(maker.userId, mp);
-          makerOrderLev.set(maker.userId, maker.leverage || mp.leverage || 1);
-          makerSharesBefore.set(maker.userId, mp.shares);
-          makerLevBefore.set(maker.userId, mp.leverage);
-          makerRealizedBefore.set(maker.userId, mp.realizedPnl);
-        }
-        makerPos.set(maker.userId, applyFill(makerPos.get(maker.userId), maker.side, fill.price, fill.qty));
-      }
-
-      await q(`UPDATE orders SET filled_quantity = filled_quantity + $2,
-               status = CASE WHEN filled_quantity + $2 >= quantity THEN 'filled' ELSE 'partial' END WHERE id=$1`,
-        [maker.id, fill.qty]);
-
-      await q(`INSERT INTO trades (market_id, price, quantity, taker_order_id, maker_order_id, taker_user, maker_user)
-               VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [marketId, fill.price, fill.qty, incomingId, maker.id, userId, maker.userId]);
-    }
-
-    const takerRealizedDelta = Math.round(takerPos.realizedPnl - takerRealizedBefore);
-    if (takerRealizedDelta !== 0) {
-      await q(`INSERT INTO ledger_entries (user_id, market_id, delta, reason) VALUES ($1,$2,$3,'realized_pnl')`,
-        [userId, marketId, takerRealizedDelta]);
-    }
-    for (const [mUser, mPos] of makerPos) {
-      const d = Math.round(mPos.realizedPnl - makerRealizedBefore.get(mUser));
-      if (d !== 0) await q(`INSERT INTO ledger_entries (user_id, market_id, delta, reason) VALUES ($1,$2,$3,'realized_pnl')`, [mUser, marketId, d]);
-    }
-
-    const takerEffLev = effectiveLeverage(takerSharesBefore, takerLevBefore, takerPos.shares, lev);
-    await savePosition(q, marketId, userId, takerPos, takerEffLev);
-    for (const [mUser, mPos] of makerPos) {
-      const effLev = effectiveLeverage(makerSharesBefore.get(mUser), makerLevBefore.get(mUser), mPos.shares, makerOrderLev.get(mUser));
-      await savePosition(q, marketId, mUser, mPos, effLev);
-    }
-
-    const incomingStatus = filledQty >= qty ? 'filled' : (filledQty > 0 ? 'partial' : 'open');
-    await q(`UPDATE orders SET filled_quantity=$2, status=$3 WHERE id=$1`, [incomingId, filledQty, incomingStatus]);
+    const result = await executeOnBook(q, book, { marketId, userId, side, price, qty, leverage: lev });
 
     await q('COMMIT');
-    return { status: 'ok', orderId: incomingId, fills, filledQty, residualQty };
+    return { status: 'ok', orderId: result.orderId, fills: result.fills, filledQty: result.filledQty, residualQty: result.residualQty };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     throw e;
@@ -180,4 +276,4 @@ async function placeOrder(input, deps) {
   }
 }
 
-module.exports = { placeOrder, effectiveLeverage, isOpeningOrIncreasing };
+module.exports = { placeOrder, executeOnBook, effectiveLeverage, isOpeningOrIncreasing };

@@ -2,23 +2,7 @@ import { getUserFromRequest } from '../../../../lib/auth';
 import { applyCors } from '../../../../server/cors';
 import { query } from '../../../../server/db';
 import { getMarketHistory } from '../../../../server/exchange/marketHistory';
-
-async function loadMarketWithMembership(marketId, userId) {
-  const { rows: marketRows } = await query(
-    'SELECT id, group_id, state FROM markets WHERE id = $1 LIMIT 1',
-    [marketId]
-  );
-  const market = marketRows[0];
-  if (!market) return { notFound: true };
-
-  const { rows: memberRows } = await query(
-    'SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2 LIMIT 1',
-    [market.group_id, userId]
-  );
-  if (memberRows.length === 0) return { forbidden: true };
-
-  return { market };
-}
+import { loadMarketWithMembership } from '../../../../server/queries/marketAccess';
 
 export default async function handler(req, res) {
   if (applyCors(req, res)) return;

@@ -179,6 +179,39 @@ describe('placeOrder', () => {
     expect(effectiveLeverage(10, 3, -5, 2)).toBe(2);
   });
 
+  // --- Regression: ux_ledger_market_user_reason is UNIQUE on (market_id,
+  // user_id, reason), but the executor used a plain INSERT for 'realized_pnl',
+  // so the SECOND realization by the same user in the same market threw a
+  // unique violation. Realized P&L must accumulate into the one ledger row.
+  it('realizes P&L twice in the same market without error (ledger accumulates)', async () => {
+    const trader = uid('ex-pnl2');
+    const mm = uid('ex-pnl2-mm');
+    await query(
+      `INSERT INTO users (id, email, starting_points) VALUES ($1,$2,100000),($3,$4,100000) ON CONFLICT (id) DO NOTHING`,
+      [trader, `${trader}@t.internal`, mm, `${mm}@t.internal`]
+    );
+    const { marketId: pnlMktId } = await createExchangeMarket(
+      { groupId: GROUP, creatorId: trader, title: 'double realize test' }, query
+    );
+    // mm quotes both sides (allowShort bypasses margin checks like the bot).
+    await placeOrder({ marketId: pnlMktId, userId: mm, side: 'sell', price: 52, qty: 20, type: 'limit', allowShort: true }, deps);
+    await placeOrder({ marketId: pnlMktId, userId: mm, side: 'buy', price: 48, qty: 20, type: 'limit', allowShort: true }, deps);
+    // trader buys 10@52, then sells back 5@48 twice — each sell realizes -20.
+    const buy = await placeOrder({ marketId: pnlMktId, userId: trader, side: 'buy', price: 52, qty: 10, type: 'limit' }, deps);
+    expect(buy.filledQty).toBe(10);
+    const sell1 = await placeOrder({ marketId: pnlMktId, userId: trader, side: 'sell', price: 48, qty: 5, type: 'limit' }, deps);
+    expect(sell1.status).toBe('ok');
+    expect(sell1.filledQty).toBe(5);
+    const sell2 = await placeOrder({ marketId: pnlMktId, userId: trader, side: 'sell', price: 48, qty: 5, type: 'limit' }, deps);
+    expect(sell2.status).toBe('ok');
+    expect(sell2.filledQty).toBe(5);
+    const { rows } = await query(
+      `SELECT COALESCE(SUM(delta),0)::int AS d FROM ledger_entries WHERE market_id=$1 AND user_id=$2 AND reason='realized_pnl'`,
+      [pnlMktId, trader]
+    );
+    expect(rows[0].d).toBe(-40);
+  });
+
   it('handles a self-trade without corrupting the position (taker and maker are the same user)', async () => {
     const self = uid('ex-self');
     await query(`INSERT INTO users (id, email, starting_points) VALUES ($1,$2,100000) ON CONFLICT (id) DO NOTHING`, [self, `${self}@t.internal`]);

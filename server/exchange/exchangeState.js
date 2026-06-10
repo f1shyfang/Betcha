@@ -21,16 +21,10 @@ function ladder(orders, botId) {
 }
 
 async function getExchangeState(marketId, userId, q = defaultQuery) {
-  const book = await loadBook(marketId, q);
   const botId = botUserId(marketId);
 
-  // Best bot bid/ask from per-order arrays (before collapsing into ladder)
-  const botBidPrices = book.bids.filter((o) => o.userId === botId).map((o) => o.price);
-  const botAskPrices = book.asks.filter((o) => o.userId === botId).map((o) => o.price);
-  const bestBid = botBidPrices.length ? Math.max(...botBidPrices) : null;
-  const bestAsk = botAskPrices.length ? Math.min(...botAskPrices) : null;
-
-  const [lastTradeRes, posRes, ordersRes, cfgRes, tapeRes, botPosRes, volRes, recentOrdersRes] = await Promise.all([
+  const [book, lastTradeRes, posRes, ordersRes, cfgRes, tapeRes, botPosRes, volRes, recentOrdersRes] = await Promise.all([
+    loadBook(marketId, q),
     q(`SELECT price FROM trades WHERE market_id=$1 ORDER BY created_at DESC LIMIT 1`, [marketId]),
     q(
       `SELECT shares, avg_entry, realized_pnl, margin_posted, leverage
@@ -64,6 +58,12 @@ async function getExchangeState(marketId, userId, q = defaultQuery) {
       [marketId]
     ),
   ]);
+
+  // Best bot bid/ask from per-order arrays (before collapsing into ladder)
+  const botBidPrices = book.bids.filter((o) => o.userId === botId).map((o) => o.price);
+  const botAskPrices = book.asks.filter((o) => o.userId === botId).map((o) => o.price);
+  const bestBid = botBidPrices.length ? Math.max(...botBidPrices) : null;
+  const bestAsk = botAskPrices.length ? Math.min(...botAskPrices) : null;
 
   const lastTrade = lastTradeRes.rows[0] ? lastTradeRes.rows[0].price : null;
   const mark = markPrice(book, lastTrade);
