@@ -14,9 +14,15 @@
 ## Demo & Visual Preview
 
 <p align="center">
+  <img src="docs/media/betcha-walkthrough.gif" alt="Animated walkthrough: landing page, sign up, create a group, create a market, place a prediction" width="100%">
+  <br>
+  <sub><b>▶ The full loop, recorded end to end:</b> landing page → sign up → create a group → open the group dashboard → create a market → place a prediction, with odds and balance updating live.</sub>
+</p>
+
+<p align="center">
   <img src="01 markets home 3.png" alt="Betcha markets home listing open markets with odds and group context" width="100%">
   <br>
-  <sub><b>▶ The full loop: browse markets, type a question, pick a group, place a prediction, resolve it.</b> Static captures live in the repo root (<code>01 markets home 3.png</code> → <code>06-resolve-market 3.PNG</code>); an animated Remotion walkthrough is scaffolded in <code>betcha-demo/</code>.</sub>
+  <sub>Static captures live in the repo root (<code>01 markets home 3.png</code> → <code>06-resolve-market 3.PNG</code>); the same flow is scaffolded as a Remotion composition in <code>betcha-demo/</code>.</sub>
 </p>
 
 ---
